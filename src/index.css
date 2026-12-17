@@ -1,0 +1,48 @@
+@import "tailwindcss";
+
+@layer base {
+  html {
+    font-family: "Noto Sans Thai", system-ui, -apple-system, sans-serif;
+    font-size: 16px;
+    background-color: #f6f6f4;
+    color: #1c1917;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    margin: 0;
+    line-height: 1.65;
+  }
+
+  /* ทำให้ช่องกรอกข้อมูลกดง่าย อ่านชัดสำหรับทุกวัย */
+  input,
+  select,
+  textarea {
+    font-size: 1rem !important;
+    line-height: 1.5;
+  }
+
+  /* โฟกัสชัดเจนเวลาคลิกหรือกดแท็บ */
+  input:focus,
+  select:focus,
+  textarea:focus {
+    outline: none;
+    border-color: #1c1917 !important;
+    box-shadow: 0 0 0 3px rgba(28, 25, 23, 0.08);
+  }
+}
+
+/* ปิดการคลุมดำโดยไม่ตั้งใจ (ยกเว้นช่องกรอกและรหัสตั๋ว) */
+html,
+body {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+input,
+textarea,
+.select-all,
+.select-text {
+  -webkit-user-select: text;
+  user-select: text;
+}
