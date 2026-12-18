@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
+import React, { useEffect, useMemo, useState } from 'react';
+import ExcelJS from 'exceljs';
 import {
   BarChart,
   Bar,
@@ -8,6 +8,7 @@ import {
   Tooltip,
   ResponsiveContainer,
   CartesianGrid,
+  LabelList,
 } from 'recharts';
 import {
   Download,
@@ -20,9 +21,94 @@ import {
   Check,
   X,
   Printer,
+  MessageSquare,
+  Store,
+  ShieldCheck,
+  Users,
 } from 'lucide-react';
 import { supabase, uploadComplaintImage } from '../supabaseClient';
 import { ADMIN_PASSCODE, STATUS_META } from '../constants/complaintMeta';
+import BeforeAfterGallery from './BeforeAfterGallery';
+
+function isOfficialPost(post) {
+  if (post?.is_official === true) return true;
+  const author = String(post?.author_name || '').trim();
+  return (
+    author.startsWith('ผู้ใหญ่บ้าน') ||
+    author.startsWith('ผู้ช่วยผู้ใหญ่บ้าน') ||
+    author.startsWith('คณะกรรมการหมู่บ้าน') ||
+    Boolean(post?.official_role)
+  );
+}
+
+function getWeekKey(date) {
+  const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((d - yearStart) / 86400000 + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+function buildPeriodSeries(complaints, period) {
+  const now = new Date();
+  const buckets = new Map();
+
+  if (period === 'day') {
+    for (let i = 6; i >= 0; i -= 1) {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+      const key = d.toISOString().slice(0, 10);
+      buckets.set(key, {
+        key,
+        label: d.toLocaleDateString('th-TH', { day: 'numeric', month: 'short' }),
+        count: 0,
+      });
+    }
+    complaints.forEach((item) => {
+      if (!item.created_at) return;
+      const d = new Date(item.created_at);
+      if (Number.isNaN(d.getTime())) return;
+      const key = d.toISOString().slice(0, 10);
+      if (buckets.has(key)) buckets.get(key).count += 1;
+    });
+  } else if (period === 'week') {
+    for (let i = 7; i >= 0; i -= 1) {
+      const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i * 7);
+      const key = getWeekKey(d);
+      buckets.set(key, {
+        key,
+        label: `ส.${key.split('-W')[1]}`,
+        count: 0,
+      });
+    }
+    complaints.forEach((item) => {
+      if (!item.created_at) return;
+      const d = new Date(item.created_at);
+      if (Number.isNaN(d.getTime())) return;
+      const key = getWeekKey(d);
+      if (buckets.has(key)) buckets.get(key).count += 1;
+    });
+  } else {
+    const startYear = now.getFullYear() - 4;
+    for (let y = startYear; y <= now.getFullYear(); y += 1) {
+      const key = String(y);
+      buckets.set(key, {
+        key,
+        label: `${y + 543}`,
+        count: 0,
+      });
+    }
+    complaints.forEach((item) => {
+      if (!item.created_at) return;
+      const d = new Date(item.created_at);
+      if (Number.isNaN(d.getTime())) return;
+      const key = String(d.getFullYear());
+      if (buckets.has(key)) buckets.get(key).count += 1;
+    });
+  }
+
+  return Array.from(buckets.values());
+}
 
 export default function AdminDashboard({ complaints, categories, onRefreshAll }) {
   const [isAdminAuth, setIsAdminAuth] = useState(
@@ -35,9 +121,15 @@ export default function AdminDashboard({ complaints, categories, onRefreshAll })
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
 
-  const [adminSubTab, setAdminSubTab] = useState('complaints'); // 'complaints' | 'categories'
+  const [adminSubTab, setAdminSubTab] = useState('complaints'); // 'complaints' | 'categories' | 'posts' | 'market'
+  const [chartPeriod, setChartPeriod] = useState('day'); // 'day' | 'week' | 'year'
   const [adminSearch, setAdminSearch] = useState('');
   const [adminStatusFilter, setAdminStatusFilter] = useState('all');
+
+  const [posts, setPosts] = useState([]);
+  const [marketItems, setMarketItems] = useState([]);
+  const [modLoading, setModLoading] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   const [editingId, setEditingId] = useState(null);
   const [editStatus, setEditStatus] = useState('pending');
@@ -49,6 +141,26 @@ export default function AdminDashboard({ complaints, categories, onRefreshAll })
   const [editingCatId, setEditingCatId] = useState(null);
   const [editingCatName, setEditingCatName] = useState('');
   const [catBusy, setCatBusy] = useState(false);
+
+  async function fetchModerationData() {
+    setModLoading(true);
+    try {
+      const [postsRes, marketRes] = await Promise.all([
+        supabase.from('community_posts').select('*').order('created_at', { ascending: false }),
+        supabase.from('market_items').select('*').order('created_at', { ascending: false }),
+      ]);
+      if (!postsRes.error && postsRes.data) setPosts(postsRes.data);
+      if (!marketRes.error && marketRes.data) setMarketItems(marketRes.data);
+    } finally {
+      setModLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (isAdminAuth) {
+      fetchModerationData();
+    }
+  }, [isAdminAuth]);
 
   async function handleAdminLogin(e) {
     e.preventDefault();
@@ -141,6 +253,32 @@ export default function AdminDashboard({ complaints, categories, onRefreshAll })
     await onRefreshAll();
   }
 
+  async function handleDeletePost(id) {
+    if (!isAdminAuth) return;
+    const ok = window.confirm('ยืนยันการลบโพสต์ข่าวสารนี้?');
+    if (!ok) return;
+
+    const { error } = await supabase.from('community_posts').delete().eq('id', id);
+    if (error) {
+      alert(`ลบโพสต์ไม่สำเร็จ: ${error.message}`);
+      return;
+    }
+    setPosts((prev) => prev.filter((p) => p.id !== id));
+  }
+
+  async function handleDeleteMarketItem(id) {
+    if (!isAdminAuth) return;
+    const ok = window.confirm('ยืนยันการลบประกาศตลาดนัดนี้?');
+    if (!ok) return;
+
+    const { error } = await supabase.from('market_items').delete().eq('id', id);
+    if (error) {
+      alert(`ลบประกาศไม่สำเร็จ: ${error.message}`);
+      return;
+    }
+    setMarketItems((prev) => prev.filter((m) => m.id !== id));
+  }
+
   async function handleAddCategory(e) {
     e.preventDefault();
     if (!isAdminAuth) return;
@@ -201,6 +339,11 @@ export default function AdminDashboard({ complaints, categories, onRefreshAll })
     }
   }
 
+  const periodChartData = useMemo(
+    () => buildPeriodSeries(complaints, chartPeriod),
+    [complaints, chartPeriod]
+  );
+
   const categoryChartData = useMemo(() => {
     const map = new Map();
     categories.forEach((c) => map.set(c.category_name, 0));
@@ -223,35 +366,138 @@ export default function AdminDashboard({ complaints, categories, onRefreshAll })
         String(item.title || '').toLowerCase().includes(q) ||
         String(item.location_name || '').toLowerCase().includes(q) ||
         String(item.reporter_name || '').toLowerCase().includes(q) ||
+        String(item.reporter_phone || '').toLowerCase().includes(q) ||
         catName.includes(q)
       );
     });
   }, [complaints, adminSearch, adminStatusFilter]);
 
-  function handleExportExcel() {
-    const rows = filteredComplaints.map((item) => ({
-      รหัสเรื่อง: item.ticket_code,
-      หมวดหมู่: item.categories?.category_name || item.custom_category || '-',
-      หัวข้อ: item.title,
-      รายละเอียด: item.description,
-      สถานที่: item.location_name || '-',
-      คลอง: item.klong || '-',
-      ตำบล: item.tambon || '-',
-      อำเภอ: item.amphoe || '-',
-      จังหวัด: item.province || '-',
-      ละติจูด: item.latitude ?? '-',
-      ลองจิจูด: item.longitude ?? '-',
-      ผู้แจ้ง: item.reporter_name || '-',
-      เบอร์โทร: item.reporter_phone || '-',
-      สถานะ: STATUS_META[item.status]?.label || item.status,
-      หมายเหตุความคืบหน้า: item.progress_notes || '-',
-      วันที่แจ้ง: item.created_at ? new Date(item.created_at).toLocaleString('th-TH') : '-',
-    }));
+  async function handleExportExcel() {
+    setExporting(true);
+    try {
+      const workbook = new ExcelJS.Workbook();
+      workbook.creator = 'BaanRao Admin';
+      const sheet = workbook.addWorksheet('Complaints', {
+        views: [{ state: 'frozen', ySplit: 2 }],
+      });
 
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Complaints');
-    XLSX.writeFile(wb, 'complaints_report.xlsx');
+      const columns = [
+        { header: 'รหัสเรื่อง', width: 14, align: 'center' },
+        { header: 'หมวดหมู่', width: 24, align: 'left' },
+        { header: 'หัวข้อ', width: 26, align: 'left' },
+        { header: 'รายละเอียด', width: 42, align: 'left' },
+        { header: 'สถานที่', width: 22, align: 'left' },
+        { header: 'หมู่', width: 12, align: 'center' },
+        { header: 'ตำบล', width: 15, align: 'center' },
+        { header: 'อำเภอ', width: 15, align: 'center' },
+        { header: 'จังหวัด', width: 15, align: 'center' },
+        { header: 'ละติจูด', width: 14, align: 'right' },
+        { header: 'ลองจิจูด', width: 15, align: 'right' },
+        { header: 'ผู้แจ้ง', width: 24, align: 'left' },
+        { header: 'เบอร์โทร', width: 16, align: 'center' },
+        { header: 'อุปกรณ์ผู้แจ้ง', width: 32, align: 'left' },
+        { header: 'สถานะ', width: 16, align: 'center' },
+        { header: 'หมายเหตุความคืบหน้า', width: 30, align: 'left' },
+        { header: 'วันที่แจ้ง', width: 22, align: 'center' },
+      ];
+
+      sheet.columns = columns.map((c) => ({ width: c.width }));
+
+      sheet.mergeCells(1, 1, 1, columns.length);
+      const titleCell = sheet.getCell(1, 1);
+      titleCell.value = 'รายงานเรื่องร้องเรียนชุมชน — หมู่ 9 ตำบลคลองห้า อำเภอคลองหลวง จังหวัดปทุมธานี';
+      titleCell.font = { name: 'Tahoma', size: 13, bold: true, color: { argb: 'FF111827' } };
+      titleCell.alignment = { vertical: 'middle', horizontal: 'left' };
+      titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF3F4F6' } };
+      sheet.getRow(1).height = 30;
+
+      const headerRow = sheet.getRow(2);
+      headerRow.height = 28;
+      columns.forEach((col, idx) => {
+        const cell = headerRow.getCell(idx + 1);
+        cell.value = col.header;
+        cell.font = { name: 'Tahoma', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF171717' } };
+        cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+        cell.border = {
+          top: { style: 'thin', color: { argb: 'FF171717' } },
+          bottom: { style: 'thin', color: { argb: 'FF171717' } },
+          left: { style: 'thin', color: { argb: 'FF404040' } },
+          right: { style: 'thin', color: { argb: 'FF404040' } },
+        };
+      });
+
+      filteredComplaints.forEach((item, rowIndex) => {
+        const values = [
+          String(item.ticket_code || '-'),
+          item.categories?.category_name || item.custom_category || '-',
+          item.title || '-',
+          item.description || '-',
+          item.location_name || '-',
+          item.klong || 'หมู่ 9',
+          item.tambon || 'คลองห้า',
+          item.amphoe || 'คลองหลวง',
+          item.province || 'ปทุมธานี',
+          item.latitude !== null && item.latitude !== undefined ? Number(item.latitude) : '-',
+          item.longitude !== null && item.longitude !== undefined ? Number(item.longitude) : '-',
+          item.reporter_name || '-',
+          item.reporter_phone ? String(item.reporter_phone) : '-',
+          item.reporter_device || '-',
+          STATUS_META[item.status]?.label || item.status,
+          item.progress_notes || '-',
+          item.created_at ? new Date(item.created_at).toLocaleString('th-TH') : '-',
+        ];
+
+        const row = sheet.addRow(values);
+        const zebraFill =
+          rowIndex % 2 === 1
+            ? { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFAFAFA' } }
+            : { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFFFF' } };
+
+        const descLines = Math.max(1, Math.ceil(String(values[3]).length / 36));
+        const titleLines = Math.max(1, Math.ceil(String(values[2]).length / 22));
+        row.height = Math.min(110, Math.max(descLines, titleLines) * 19 + 8);
+
+        columns.forEach((col, colIdx) => {
+          const cell = row.getCell(colIdx + 1);
+          cell.font = { name: 'Tahoma', size: 10, color: { argb: 'FF1F2937' } };
+          cell.fill = zebraFill;
+          cell.alignment = {
+            vertical: 'middle',
+            horizontal: col.align,
+            wrapText: true,
+          };
+          cell.border = {
+            top: { style: 'thin', color: { argb: 'FFE5E7EB' } },
+            bottom: { style: 'thin', color: { argb: 'FFE5E7EB' } },
+            left: { style: 'thin', color: { argb: 'FFE5E7EB' } },
+            right: { style: 'thin', color: { argb: 'FFE5E7EB' } },
+          };
+        });
+      });
+
+      sheet.autoFilter = {
+        from: { row: 2, column: 1 },
+        to: { row: Math.max(2, filteredComplaints.length + 2), column: columns.length },
+      };
+
+      const buffer = await workbook.xlsx.writeBuffer();
+      const blob = new Blob([buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'complaints_report.xlsx';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      alert(`ส่งออก Excel ไม่สำเร็จ: ${err.message}`);
+    } finally {
+      setExporting(false);
+    }
   }
 
   if (!isAdminAuth) {
@@ -339,25 +585,125 @@ export default function AdminDashboard({ complaints, categories, onRefreshAll })
 
   return (
     <div className="space-y-4">
-      {/* กราฟสรุปตามหมวดหมู่ */}
+      {/* กราฟแนวโน้ม รายวัน / สัปดาห์ / ปี */}
       <div className="rounded-2xl border border-neutral-200 bg-white p-5">
-        <h2 className="mb-3 text-base font-bold text-neutral-900">สถิติจำนวนเรื่องแยกตามหมวดหมู่</h2>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold text-neutral-900">
+              สถิติจำนวนเรื่องตามช่วงเวลา
+            </h2>
+            <p className="text-xs text-neutral-500">
+              {chartPeriod === 'day' && 'ย้อนหลัง 7 วัน'}
+              {chartPeriod === 'week' && 'ย้อนหลัง 8 สัปดาห์'}
+              {chartPeriod === 'year' && 'ย้อนหลัง 5 ปี (พ.ศ.)'}
+            </p>
+          </div>
+
+          <div className="inline-flex rounded-xl border border-neutral-200 bg-neutral-50 p-1 text-xs">
+            {[
+              { id: 'day', label: 'รายวัน' },
+              { id: 'week', label: 'รายสัปดาห์' },
+              { id: 'year', label: 'รายปี' },
+            ].map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setChartPeriod(p.id)}
+                className={`rounded-lg px-3 py-1.5 font-semibold transition ${
+                  chartPeriod === p.id
+                    ? 'bg-neutral-900 text-white'
+                    : 'text-neutral-700 hover:bg-neutral-200/70'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="h-56 w-full">
           <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={categoryChartData}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#e5e5e5" />
-              <XAxis dataKey="name" tick={{ fontSize: 11 }} />
+            <BarChart data={periodChartData} margin={{ top: 16, right: 16, left: 0, bottom: 4 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e5e5e5" vertical={false} />
+              <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#262626' }} />
               <YAxis allowDecimals={false} tick={{ fontSize: 11 }} />
               <Tooltip />
-              <Bar dataKey="count" name="จำนวนเรื่อง" fill="#171717" radius={[6, 6, 0, 0]} />
+              <Bar dataKey="count" name="จำนวนเรื่อง" fill="#171717" radius={[6, 6, 0, 0]}>
+                <LabelList dataKey="count" position="top" fontSize={11} fill="#171717" />
+              </Bar>
             </BarChart>
           </ResponsiveContainer>
         </div>
       </div>
 
-      {/* แถบเมนูย่อยและปุ่มส่งออก / พิมพ์ / ออกจากระบบ */}
+      {/* กราฟสรุปทุกหมวดหมู่ + สรุปสถานะ */}
+      <div className="grid gap-4 lg:grid-cols-3">
+        <div className="rounded-2xl border border-neutral-200 bg-white p-5 lg:col-span-2">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-bold text-neutral-900">
+              สถิติจำนวนเรื่องแยกตามหมวดหมู่ ({categoryChartData.length} หมวด)
+            </h2>
+            <span className="text-xs text-neutral-500">รวมทั้งหมด {complaints.length} เรื่อง</span>
+          </div>
+
+          <div
+            className="w-full"
+            style={{ height: Math.max(240, categoryChartData.length * 44) }}
+          >
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={categoryChartData}
+                layout="vertical"
+                margin={{ top: 4, right: 36, left: 16, bottom: 4 }}
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke="#e5e5e5" horizontal={false} />
+                <XAxis type="number" allowDecimals={false} tick={{ fontSize: 11 }} />
+                <YAxis
+                  type="category"
+                  dataKey="name"
+                  width={190}
+                  tick={{ fontSize: 11, fill: '#262626' }}
+                />
+                <Tooltip />
+                <Bar dataKey="count" name="จำนวนเรื่อง" fill="#171717" radius={[0, 6, 6, 0]}>
+                  <LabelList dataKey="count" position="right" fontSize={11} fill="#171717" />
+                </Bar>
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="flex flex-col justify-between rounded-2xl border border-neutral-200 bg-white p-5">
+          <div>
+            <h3 className="mb-3 text-base font-bold text-neutral-900">สรุปตามสถานะ</h3>
+            <div className="space-y-2.5 text-sm">
+              {[
+                { key: 'pending', label: 'รอดำเนินการ' },
+                { key: 'in_progress', label: 'กำลังแก้ไข' },
+                { key: 'resolved', label: 'เสร็จสิ้น' },
+                { key: 'rejected', label: 'ปฏิเสธ' },
+              ].map((st) => {
+                const count = complaints.filter((c) => c.status === st.key).length;
+                return (
+                  <div
+                    key={st.key}
+                    className="flex items-center justify-between rounded-xl border border-neutral-100 bg-neutral-50 px-3.5 py-2.5"
+                  >
+                    <span className="text-neutral-700">{st.label}</span>
+                    <span className="font-mono text-sm font-bold text-neutral-900">{count}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+          <p className="mt-4 text-[11px] text-neutral-400">
+            อิงข้อมูลจากตาราง categories และ complaints แบบเรียลไทม์
+          </p>
+        </div>
+      </div>
+
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-neutral-200 bg-white p-4">
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             onClick={() => setAdminSubTab('complaints')}
             className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
@@ -379,6 +725,34 @@ export default function AdminDashboard({ complaints, categories, onRefreshAll })
             <FolderCog className="h-4 w-4" />
             จัดการหมวดหมู่ ({categories.length})
           </button>
+          <button
+            onClick={() => {
+              setAdminSubTab('posts');
+              fetchModerationData();
+            }}
+            className={`flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              adminSubTab === 'posts'
+                ? 'bg-neutral-900 text-white'
+                : 'bg-neutral-100 text-neutral-700 hover:bg-neutral-200'
+            }`}
+          >
+            <MessageSquare className="h-4 w-4" />
+            จัดการข่าวสาร ({posts.length})
+          </button>
+          <button
+            onClick={() => {
+              setAdminSubTab('market');
+              fetchModerationData();
+            }}
+            className={`flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+              adminSubTab === 'market'
+                ? 'bg-neutral-900 text-white'
+                : 'bg-neutral-100 text-neutral-700 hover:bg-neutral-200'
+            }`}
+          >
+            <Store className="h-4 w-4" />
+            จัดการตลาดนัด ({marketItems.length})
+          </button>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -394,11 +768,12 @@ export default function AdminDashboard({ complaints, categories, onRefreshAll })
               </button>
               <button
                 type="button"
+                disabled={exporting}
                 onClick={handleExportExcel}
-                className="flex items-center gap-1.5 rounded-lg border border-neutral-900 bg-neutral-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800"
+                className="flex items-center gap-1.5 rounded-lg border border-neutral-900 bg-neutral-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 disabled:opacity-50"
               >
                 <Download className="h-4 w-4" />
-                ส่งออก Excel (.xlsx)
+                {exporting ? 'กำลังสร้างไฟล์...' : 'ส่งออก Excel (.xlsx)'}
               </button>
             </>
           )}
@@ -420,7 +795,7 @@ export default function AdminDashboard({ complaints, categories, onRefreshAll })
               type="text"
               value={adminSearch}
               onChange={(e) => setAdminSearch(e.target.value)}
-              placeholder="ค้นหารหัสตั๋ว, หัวข้อ, สถานที่, ผู้แจ้ง..."
+              placeholder="ค้นหารหัสตั๋ว, หัวข้อ, สถานที่, ผู้แจ้ง, เบอร์โทร..."
               className="min-w-[220px] flex-1 rounded-lg border border-neutral-300 px-3 py-2 text-sm focus:border-neutral-900 focus:outline-none"
             />
             <select
@@ -472,6 +847,11 @@ export default function AdminDashboard({ complaints, categories, onRefreshAll })
                         สถานที่: {item.location_name || '-'} | ผู้แจ้ง:{' '}
                         {item.reporter_name || '-'} ({item.reporter_phone || '-'})
                       </p>
+                      {item.reporter_device && (
+                        <p className="mt-0.5 max-w-2xl truncate text-[11px] text-neutral-400">
+                          อุปกรณ์: {item.reporter_device}
+                        </p>
+                      )}
                     </div>
 
                     <div className="flex gap-2">
@@ -491,36 +871,14 @@ export default function AdminDashboard({ complaints, categories, onRefreshAll })
                     </div>
                   </div>
 
-                  {(item.image_path || item.progress_image || item.progress_notes) && (
-                    <div className="mt-4 flex flex-wrap gap-4 border-t border-neutral-100 pt-4">
-                      {item.image_path && (
-                        <div>
-                          <p className="mb-1 text-xs text-neutral-500">ก่อนแก้ไข</p>
-                          <img
-                            src={item.image_path}
-                            alt="ก่อนแก้ไข"
-                            className="h-28 w-40 rounded-lg border border-neutral-200 object-cover"
-                          />
-                        </div>
-                      )}
-                      {item.progress_image && (
-                        <div>
-                          <p className="mb-1 text-xs text-neutral-500">หลังแก้ไข</p>
-                          <img
-                            src={item.progress_image}
-                            alt="หลังแก้ไข"
-                            className="h-28 w-40 rounded-lg border border-neutral-200 object-cover"
-                          />
-                        </div>
-                      )}
-                      {item.progress_notes && (
-                        <div className="max-w-md text-xs text-neutral-700">
-                          <p className="font-semibold text-neutral-500">บันทึกเจ้าหน้าที่:</p>
-                          <p className="mt-1">{item.progress_notes}</p>
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  <div className="mt-4">
+                    <BeforeAfterGallery
+                      beforeImage={item.image_path}
+                      afterImage={item.progress_image}
+                      notes={item.progress_notes}
+                      emptyAfterText='ยังไม่มีรูปหลังแก้ไข (กด "อัปเดตสถานะ" เพื่อเพิ่มรูป)'
+                    />
+                  </div>
 
                   {isEditing && (
                     <div className="mt-4 space-y-3 rounded-xl border border-neutral-200 bg-neutral-50 p-4">
@@ -676,6 +1034,141 @@ export default function AdminDashboard({ complaints, categories, onRefreshAll })
               );
             })}
           </div>
+        </div>
+      )}
+
+      {adminSubTab === 'posts' && (
+        <div className="space-y-3">
+          {modLoading ? (
+            <div className="rounded-2xl border border-neutral-200 bg-white p-8 text-center text-sm text-neutral-500">
+              กำลังโหลดโพสต์ข่าวสาร...
+            </div>
+          ) : posts.length === 0 ? (
+            <div className="rounded-2xl border border-neutral-200 bg-white p-8 text-center text-sm text-neutral-500">
+              ยังไม่มีโพสต์ข่าวสารในระบบ
+            </div>
+          ) : (
+            posts.map((post) => {
+              const official = isOfficialPost(post);
+              return (
+                <div
+                  key={post.id}
+                  className={`flex flex-wrap items-start justify-between gap-3 rounded-2xl border border-l-4 p-5 ${
+                    official
+                      ? 'border-blue-200 border-l-blue-700 bg-blue-50/40'
+                      : 'border-neutral-200 border-l-neutral-300 bg-white'
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {official ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-blue-700 px-2.5 py-0.5 text-xs font-semibold text-white">
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                          ประกาศทางการ
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-neutral-200 bg-neutral-100 px-2.5 py-0.5 text-xs font-medium text-neutral-700">
+                          <Users className="h-3.5 w-3.5" />
+                          โพสต์ชาวบ้าน
+                        </span>
+                      )}
+                      <span className="rounded-full border border-neutral-200 bg-white px-2.5 py-0.5 text-xs font-semibold text-neutral-800">
+                        {post.tag || 'ทั่วไป'}
+                      </span>
+                      <span className="text-xs text-neutral-500">
+                        ผู้โพสต์:{' '}
+                        <strong className="text-neutral-800">{post.author_name || '-'}</strong> | โทร:{' '}
+                        <strong className="text-neutral-800">{post.author_phone || '-'}</strong>
+                      </span>
+                      <span className="text-xs text-neutral-400">
+                        • {post.created_at ? new Date(post.created_at).toLocaleString('th-TH') : ''}
+                      </span>
+                    </div>
+                    <h3 className="text-sm font-bold text-neutral-900">
+                      {post.title || 'ไม่มีหัวข้อ'}
+                    </h3>
+                    <p className="whitespace-pre-line text-xs text-neutral-700">{post.content}</p>
+                    {post.author_device && (
+                      <p className="max-w-2xl truncate text-[11px] text-neutral-400">
+                        อุปกรณ์: {post.author_device}
+                      </p>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleDeletePost(post.id)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    ลบโพสต์
+                  </button>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {adminSubTab === 'market' && (
+        <div className="space-y-3">
+          {modLoading ? (
+            <div className="rounded-2xl border border-neutral-200 bg-white p-8 text-center text-sm text-neutral-500">
+              กำลังโหลดประกาศตลาดนัด...
+            </div>
+          ) : marketItems.length === 0 ? (
+            <div className="rounded-2xl border border-neutral-200 bg-white p-8 text-center text-sm text-neutral-500">
+              ยังไม่มีประกาศตลาดนัดในระบบ
+            </div>
+          ) : (
+            marketItems.map((item) => (
+              <div
+                key={item.id}
+                className="flex flex-wrap items-start justify-between gap-3 rounded-2xl border border-neutral-200 bg-white p-5"
+              >
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-full bg-neutral-100 px-2.5 py-0.5 text-xs font-semibold text-neutral-800">
+                      {item.post_type || 'ประกาศ'}
+                    </span>
+                    <span className="text-xs text-neutral-500">
+                      ผู้ขาย:{' '}
+                      <strong className="text-neutral-800">{item.seller_name || '-'}</strong> | โทร:{' '}
+                      <strong className="text-neutral-800">
+                        {item.seller_phone || item.contact_phone || '-'}
+                      </strong>
+                    </span>
+                    <span className="text-xs text-neutral-400">
+                      • {item.created_at ? new Date(item.created_at).toLocaleString('th-TH') : ''}
+                    </span>
+                  </div>
+                  <h3 className="text-sm font-bold text-neutral-900">
+                    {item.title || 'ไม่มีชื่อสินค้า'} —{' '}
+                    {item.post_type === 'แจกฟรี' || Number(item.price) === 0
+                      ? 'ฟรี'
+                      : `${Number(item.price).toLocaleString('th-TH')} บาท`}
+                  </h3>
+                  {item.description && (
+                    <p className="whitespace-pre-line text-xs text-neutral-700">{item.description}</p>
+                  )}
+                  {item.seller_device && (
+                    <p className="max-w-2xl truncate text-[11px] text-neutral-400">
+                      อุปกรณ์: {item.seller_device}
+                    </p>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleDeleteMarketItem(item.id)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  ลบประกาศ
+                </button>
+              </div>
+            ))
+          )}
         </div>
       )}
     </div>

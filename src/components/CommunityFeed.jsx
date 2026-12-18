@@ -83,6 +83,16 @@ export default function CommunityFeed() {
 
       if (error) throw error;
 
+      // ส่งแจ้งเตือนจุดสีแดงไปที่กระดิ่งของ "ประชาชน"
+      await supabase.from('notifications').insert([
+        {
+          target_role: 'citizen',
+          category: 'community_news',
+          title: `ข่าวสารชุมชนใหม่ (${tag})`,
+          message: title.trim(),
+        },
+      ]);
+
       setAuthorName('');
       setTag('พูดคุย');
       setTitle('');
@@ -324,7 +334,7 @@ export default function CommunityFeed() {
                       </span>
                       <span className="text-xs font-medium text-stone-700">{post.author_name}</span>
                       <span className="text-xs text-stone-400">
-                        • {post.created_at ? new Date(post.created_at).toLocaleString('th-TH') : ''}
+                        - {post.created_at ? new Date(post.created_at).toLocaleString('th-TH') : ''}
                       </span>
                     </div>
                     <h3 className="mt-2 text-base font-bold text-stone-900">{post.title}</h3>

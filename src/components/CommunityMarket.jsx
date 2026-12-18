@@ -78,13 +78,15 @@ export default function CommunityMarket() {
         ? `${description.trim() ? `${description.trim()}\n` : ''}LINE ID: @${cleanLine}`
         : description.trim() || null;
 
+      const finalPrice = postType === 'แจกฟรี' ? 0 : Number(price || 0);
+
       const { error } = await supabase.from('market_items').insert([
         {
           seller_name: sellerName.trim(),
           contact_phone: contactPhone.trim() || null,
           post_type: postType,
           title: title.trim(),
-          price: postType === 'แจกฟรี' ? 0 : Number(price || 0),
+          price: finalPrice,
           description: noteWithLine,
           image_url: imageUrl,
           status: 'available',
@@ -92,6 +94,20 @@ export default function CommunityMarket() {
       ]);
 
       if (error) throw error;
+
+      // ส่งแจ้งเตือนจุดสีแดงไปที่กระดิ่งของ "ประชาชน"
+      await supabase.from('notifications').insert([
+        {
+          target_role: 'citizen',
+          category: 'market',
+          title: `ประกาศตลาดนัดชุมชนใหม่ (${postType})`,
+          message: `${title.trim()} — ${
+            postType === 'แจกฟรี' || finalPrice === 0
+              ? 'ฟรี'
+              : `${finalPrice.toLocaleString('th-TH')} บาท`
+          }`,
+        },
+      ]);
 
       setSellerName('');
       setContactPhone('');

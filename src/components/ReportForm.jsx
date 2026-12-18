@@ -18,10 +18,10 @@ const initialForm = {
   title: '',
   description: '',
   location_name: '',
-  klong: '',
-  tambon: '',
-  amphoe: '',
-  province: '',
+  klong: 'หมู่ 9',
+  tambon: 'คลองห้า',
+  amphoe: 'คลองหลวง',
+  province: 'ปทุมธานี',
   latitude: '',
   longitude: '',
   reporter_name: '',
@@ -202,6 +202,17 @@ export default function ReportForm({ categories, complaints = [], onCreated }) {
 
       if (error) throw error;
 
+      // แจ้งเตือนจุดสีแดงเฉพาะฝั่ง "ผู้รับเรื่อง" (ผู้ใหญ่บ้าน/ผู้ช่วย)
+      await supabase.from('notifications').insert([
+        {
+          target_role: 'receiver',
+          category: 'new_complaint',
+          title: `มีเหตุแจ้งปัญหาใหม่ (#${data.ticket_code})`,
+          message: `${data.title}${data.location_name ? ` — ${data.location_name}` : ''}`,
+          ref_id: String(data.ticket_code),
+        },
+      ]);
+
       await notifyNewComplaint(data, data.categories?.category_name);
 
       setCreatedTicket(data);
@@ -221,7 +232,9 @@ export default function ReportForm({ categories, complaints = [], onCreated }) {
   return (
     <div className="mx-auto max-w-3xl space-y-6">
       <div className="rounded-2xl border border-neutral-200 bg-white p-6">
-        <h2 className="mb-4 text-lg font-bold text-neutral-900">แบบฟอร์มแจ้งปัญหาชุมชน</h2>
+        <h2 className="mb-4 text-lg font-bold text-neutral-900">
+          แบบฟอร์มแจ้งปัญหาชุมชน (หมู่ 9 ตำบลคลองห้า)
+        </h2>
 
         {createdTicket && (
           <div className="mb-6 rounded-xl border border-neutral-900 bg-neutral-50 p-4 text-neutral-900">
@@ -316,7 +329,7 @@ export default function ReportForm({ categories, complaints = [], onCreated }) {
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-neutral-700">คลอง / ซอย</label>
+              <label className="mb-1 block text-xs font-medium text-neutral-700">หมู่ / คลอง / ซอย</label>
               <input
                 type="text"
                 value={form.klong}
